@@ -52,6 +52,8 @@ pub struct FoxgloveCustomWriter {
 
 struct CustomWriter {
     callbacks: FoxgloveCustomWriter,
+    /// Number of bytes written so far. Used as the stream position if there is no `seek_fn`.
+    position: u64,
 }
 
 impl Write for CustomWriter {
@@ -75,6 +77,7 @@ impl Write for CustomWriter {
             return Err(std::io::Error::from_raw_os_error(error));
         }
 
+        self.position += written as u64;
         Ok(written)
     }
 
@@ -95,10 +98,14 @@ impl Write for CustomWriter {
 
 impl Seek for CustomWriter {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        let seek_fn = self
-            .callbacks
-            .seek_fn
-            .expect("seek_fn checked in do_foxglove_mcap_open");
+        let Some(seek_fn) = self.callbacks.seek_fn else {
+            // The MCAP writer still queries the current position when seeking is disabled.
+            return match pos {
+                SeekFrom::Start(n) if n == self.position => Ok(n),
+                SeekFrom::Current(0) => Ok(self.position),
+                _ => Err(std::io::Error::other("seek on unseekable writer")),
+            };
+        };
 
         let (offset, whence) = match pos {
             SeekFrom::Start(n) => (n as i64, 0), // SEEK_SET
@@ -372,6 +379,7 @@ unsafe fn do_foxglove_mcap_open(
         }
         let custom_writer = CustomWriter {
             callbacks: custom_writer_callbacks,
+            position: 0,
         };
 
         let writer = builder.create(custom_writer)?;
@@ -1040,4 +1048,79 @@ pub(crate) fn log_msg_to_channel<T: foxglove::Encode>(
         sink_id,
     );
     FoxgloveError::Ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn write(
+        context: *mut c_void,
+        data: *const u8,
+        len: usize,
+        _error: *mut i32,
+    ) -> usize {
+        // Safety: the context is the `Vec<u8>` in the test, which outlives the writer.
+        let output = unsafe { &mut *context.cast::<Vec<u8>>() };
+        // Safety: the writer passes a valid buffer of `len` bytes.
+        output.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+        len
+    }
+
+    unsafe extern "C" fn flush(_context: *mut c_void) -> i32 {
+        0
+    }
+
+    #[test]
+    fn test_mcap_custom_writer_without_seek_fn() {
+        for use_chunks in [true, false] {
+            let context = foxglove::Context::new();
+            let mut output: Vec<u8> = Vec::new();
+            let custom_writer = FoxgloveCustomWriter {
+                context: (&raw mut output).cast(),
+                write_fn: Some(write),
+                flush_fn: Some(flush),
+                seek_fn: None,
+            };
+            let options = FoxgloveMcapOptions {
+                context: Arc::as_ptr(&context),
+                custom_writer: &raw const custom_writer,
+                disable_seeking: true,
+                use_chunks,
+                ..foxglove_mcap_options_default()
+            };
+
+            let mut writer = std::ptr::null_mut();
+            // Safety: `options` and everything it points to outlive the writer.
+            let error = unsafe { foxglove_mcap_open(&options, &raw mut writer) };
+            assert_eq!(error, FoxgloveError::Ok);
+
+            let channel = context
+                .channel_builder("/topic")
+                .message_encoding("json")
+                .build_raw()
+                .expect("failed to create channel");
+            channel.log(b"{}");
+
+            // Safety: `writer` was created by `foxglove_mcap_open` and is closed only once.
+            let error = unsafe { foxglove_mcap_close(writer.as_mut()) };
+            assert_eq!(error, FoxgloveError::Ok);
+
+            // The summary and the chunk are found through the stream positions in the file.
+            let summary = mcap::Summary::read(&output)
+                .expect("failed to read summary")
+                .expect("missing summary");
+            let stats = summary.stats.as_ref().expect("missing statistics");
+            assert_eq!(stats.message_count, 1);
+            assert_eq!(summary.chunk_indexes.len(), usize::from(use_chunks));
+            for chunk_index in &summary.chunk_indexes {
+                let messages = summary
+                    .stream_chunk(&output, chunk_index)
+                    .expect("failed to read chunk")
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("failed to read messages");
+                assert_eq!(messages.len(), 1);
+            }
+        }
+    }
 }
